@@ -638,3 +638,247 @@ ISI TEKS BROADCAST DI SINI
 // ============================================================
 // HANDLER PESAN
 // ============================================================
+async function handleMessage(sock, message) {
+  const startTime = Date.now()
+
+  if (!message || !message.message) return
+  if (message.key?.remoteJid === 'status@broadcast') return
+
+  const jid = message.key?.remoteJid
+  if (!jid) return
+
+  const messageText = extractMessageText(message).trim()
+  if (!messageText.startsWith('.')) return
+
+  const inGroup = isGroupJid(jid)
+  const senderJid = resolveSenderJid(message)
+  const senderNumber = senderJid ? normalizeNumber(senderJid) : ''
+
+  // Perintah bot hanya boleh digunakan oleh owner.
+  if (!isOwner(message, senderNumber)) return
+
+  const [command] = messageText.split(/\s+/)
+  const commandName = command.toLowerCase()
+  // Ambil argumen apa adanya agar baris baru / spasi pada pesan broadcast tidak hilang.
+  const argumentText = messageText.slice(command.length).trim()
+
+  // Jika owner mengetik di chat pribadi, pushName milik owner sendiri, bukan lawan bicara.
+  const pushName = message.key?.fromMe && !inGroup
+    ? ''
+    : (message.pushName || '')
+
+  try {
+    switch (commandName) {
+      case '.menu': {
+        await sendMenu(sock, jid, getMainMenu(startTime))
+        break
+      }
+
+      case '.grub': {
+        await sendMenu(sock, jid, getGroupMenu(startTime))
+        break
+      }
+
+      case '.joingrub': {
+        await runExclusive(sock, jid, 'joingrub', () => joinGroups(sock, jid))
+        break
+      }
+
+      case '.savenomor': {
+        const name = pushName || `Kontak ${senderNumber || 'Baru'}`
+        await saveSenderContact(sock, jid, senderNumber, name)
+        break
+      }
+
+      case '.addgrub': {
+        const groupMetadata = inGroup
+          ? await sock.groupMetadata(jid).catch(() => null)
+          : null
+
+        await addCurrentGroup(sock, jid, groupMetadata?.subject || 'Grup WhatsApp')
+        break
+      }
+
+      case '.delgrub': {
+        await deleteCurrentGroup(sock, jid)
+        break
+      }
+
+      case '.listgrub': {
+        await listRegisteredGroups(sock, jid)
+        break
+      }
+
+      case '.sendmessage': {
+        await runExclusive(sock, jid, 'sendmessage', () => broadcastMessage(sock, jid))
+        break
+      }
+
+      default:
+        break
+    }
+  } catch (error) {
+    console.error(`Error pada perintah ${commandName}:`, error?.stack || error)
+
+    await sendText(
+      sock,
+      jid,
+      `❌ Terjadi kesalahan saat menjalankan ${commandName}.\nPeriksa terminal/log bot untuk detailnya.`
+    ).catch(() => {})
+  }
+}
+
+// ============================================================
+// KONEKSI WHATSAPP
+// ============================================================
+let reconnectTimer = null
+let isStarting = false
+let shouldReconnect = true
+let currentSock = null
+
+async function requestFixedPairingCode(sock, state) {
+  if (state.requested || sock.authState.creds.registered) return
+  state.requested = true
+
+  try {
+    await wait(CONFIG.pairingRequestDelayMs)
+
+    const phone = normalizeNumber(CONFIG.phoneNumber)
+    if (!phone) throw new Error('CONFIG.phoneNumber tidak valid.')
+
+    const code = await sock.requestPairingCode(phone, normalizePairingCode(CONFIG.pairingCode))
+    const shown = code && code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code
+    console.log(`🔑 Pairing code: ${shown}`)
+    console.log('➡️  WhatsApp > Perangkat tertaut > Tautkan perangkat > Tautkan dengan nomor telepon.')
+  } catch (error) {
+    state.requested = false
+    console.error('Gagal meminta pairing code:', error?.message || error)
+  }
+}
+
+async function startBot() {
+  if (isStarting) return
+  isStarting = true
+
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(CONFIG.authDirectory)
+
+    const sock = makeWASocket({
+      auth: state,
+      logger,
+      printQRInTerminal: false,
+      browser: [CONFIG.botName, 'Chrome', '1.0.0'],
+      markOnlineOnConnect: false,
+      syncFullHistory: false
+    })
+
+    currentSock = sock
+    const pairingState = { requested: false }
+
+    sock.ev.on('creds.update', saveCreds)
+
+    sock.ev.on('messages.upsert', ({ messages, type }) => {
+      if (type !== 'notify') return
+      for (const message of messages) {
+        handleMessage(sock, message).catch((error) => {
+          console.error('Error handler pesan:', error?.stack || error)
+        })
+      }
+    })
+
+    sock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect, qr } = update
+
+      // Event qr muncul saat socket siap menerima permintaan pairing.
+      if (qr) {
+        requestFixedPairingCode(sock, pairingState)
+      }
+
+      if (connection === 'connecting') {
+        console.log('🔄 Menghubungkan ke WhatsApp...')
+      }
+
+      if (connection === 'open') {
+        console.log('✅ Bot berhasil terhubung ke WhatsApp.')
+        console.log(`🤖 ${CONFIG.botName} ${CONFIG.botVersion}`)
+      }
+
+      if (connection === 'close') {
+        pairingState.requested = false
+
+        const statusCode = lastDisconnect?.error?.output?.statusCode
+        const loggedOut = statusCode === DisconnectReason.loggedOut
+        const replaced = statusCode === DisconnectReason.connectionReplaced
+
+        console.log(`⚠️ Koneksi WhatsApp terputus (kode: ${statusCode ?? 'tidak diketahui'}).`)
+
+        if (loggedOut) {
+          shouldReconnect = false
+          console.log('❌ Sesi telah logout. Hapus folder auth_info dan hubungkan ulang.')
+          return
+        }
+
+        if (replaced) {
+          shouldReconnect = false
+          console.log('❌ Sesi digantikan oleh koneksi lain. Tutup sesi lain lalu jalankan ulang bot.')
+          return
+        }
+
+        if (shouldReconnect && !reconnectTimer) {
+          console.log(`🔄 Mencoba menghubungkan ulang dalam ${CONFIG.reconnectDelayMs / 1000} detik...`)
+
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null
+            startBot().catch((error) => {
+              console.error('Gagal memulai ulang bot:', error?.message || error)
+            })
+          }, CONFIG.reconnectDelayMs)
+        }
+      }
+    })
+  } catch (error) {
+    console.error('Gagal memulai bot:', error?.stack || error)
+
+    // Jadwalkan ulang bila start gagal sebelum socket terbentuk.
+    if (shouldReconnect && !reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null
+        startBot().catch(() => {})
+      }, CONFIG.reconnectDelayMs)
+    }
+  } finally {
+    isStarting = false
+  }
+}
+
+// ============================================================
+// PENANGANAN PROSES
+// ============================================================
+function shutdown(signal) {
+  console.log(`\n🛑 Menerima ${signal}, menghentikan bot...`)
+  shouldReconnect = false
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  try { currentSock?.end(undefined) } catch {}
+  setTimeout(() => process.exit(0), 500)
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'))
+process.on('SIGTERM', () => shutdown('SIGTERM'))
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection:', reason)
+})
+process.on('uncaughtException', (error) => {
+  console.error('Uncaught exception:', error)
+})
+
+// Validasi pairing code saat startup supaya salah konfigurasi langsung ketahuan.
+try {
+  normalizePairingCode(CONFIG.pairingCode)
+} catch (error) {
+  console.error(`❌ ${error.message}`)
+  process.exit(1)
+}
+
+startBot().catch((error) => {
+  console.error('Gagal menjalankan bot:', error?.stack || error)
+})
